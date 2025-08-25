@@ -1,0 +1,235 @@
+Here’s a clear, step-by-step, theory-only guide to what your GitHub-powered RAG app is and how each part works.
+
+1) What you’re building
+
+A system that answers questions about your GitHub repos (code, READMEs, docs) by:
+
+Retrieving the most relevant snippets from your repos, then
+
+Generating an answer grounded in those snippets (so it cites real context, not guesses).
+
+2) High-level architecture (mental model)
+
+Data layer: Your GitHub repos → files → chunks → embeddings → vector index.
+
+RAG service (backend): FastAPI endpoints that handle ingestion, search, and answer generation.
+
+LLM layer: An LLM (OpenAI) that writes answers using retrieved context.
+
+Frontend: A simple chat UI that streams the answer + shows retrieved sources.
+
+Orchestration: Docker Compose to run backend + frontend (+ optional vector DB).
+
+3) Ingestion pipeline (how your knowledge base is built)
+
+Source selection
+
+Choose repos (public or via OAuth for private).
+
+Include only useful paths (e.g., README.md, /docs/**, /src/**, *.md, *.py, *.ts, etc.).
+
+Exclude noise (node_modules, dist, large binaries).
+
+Cloning & parsing
+
+Clone repos locally or pull via GitHub API.
+
+Parse files; for code, optionally use language-aware parsers (e.g., tree-sitter) to extract functions/classes and docstrings.
+
+Normalization & metadata
+
+Normalize text (UTF-8, line endings).
+
+Compute stable IDs (e.g., file path + hash) to support incremental updates.
+
+Attach metadata: repo, path, language, symbol (if code), commit_sha, last_modified.
+
+Chunking
+
+Split content into chunks (e.g., 300–800 tokens) with overlap (e.g., 50–150 tokens) to preserve context.
+
+For code, consider semantic chunking (by function/class) instead of fixed length.
+
+Embeddings
+
+Convert each chunk to a dense vector via an embedding model.
+
+Store vectors + metadata in a vector store (FAISS locally; Qdrant/Pinecone for cloud).
+
+Index maintenance
+
+On re-ingest: detect changed files via hashes; upsert changed chunks; delete removed ones.
+
+Keep a small BM25/keyword index alongside the vector index for hybrid retrieval.
+
+4) Query pipeline (how a question becomes an answer)
+
+User question arrives → /query.
+
+(Optional) Query rewriting
+
+Shorten/clarify the query; add repo hints if needed.
+
+Candidate retrieval (top-K)
+
+Use hybrid search: vector similarity + BM25 keyword.
+
+Fetch, say, K=20 candidates with metadata.
+
+Reranking (quality boost)
+
+Use a cross-encoder/LLM reranker to re-order candidates by true relevance.
+
+Keep top-N (e.g., N=6–10) as the context window.
+
+Prompt assembly
+
+System instructions: “Answer strictly from provided context; cite sources.”
+
+User question.
+
+Context block: the retrieved snippets with their file paths.
+
+Safety rails: max tokens; truncate when needed.
+
+Answer generation
+
+LLM drafts a response grounded in the snippets.
+
+Include citations (file path + line span or symbol) under each claim.
+
+Post-processing
+
+Format code blocks, bullet points.
+
+(Optional) Run a verifier pass to ensure every statement is supported by context.
+
+Return structured JSON: answer, sources[], latency_ms, tokens_used.
+
+5) Core endpoints (conceptually)
+
+POST /ingest – Give a list of repos/branches; triggers (re)indexing.
+
+POST /query – Body: question, filters (repo, path, language). Returns answer + sources.
+
+POST /upload – Optional: upload extra docs into the same index.
+
+GET /health – Liveness/readiness checks.
+
+6) Frontend behavior (theory)
+
+Chat box → sends /query.
+
+Streams tokens as the LLM writes.
+
+Shows retrieved chunks as expandable citations with file path & commit SHA.
+
+Offers quick filters (repo, language) and a “view in GitHub” link (path + line anchors).
+
+7) Prompting strategy (inside the backend)
+
+System prompt:
+
+“Cite sources with file paths.”
+
+“If answer isn’t in context, say you don’t know and suggest where to look.”
+
+“Prefer concise, actionable steps; include code samples only if present or trivial to derive from provided context.”
+
+Templates for different intents: “how-to”, “debug”, “API usage”, “design overview”.
+
+Refusal policy: don’t speculate beyond context for technical facts.
+
+8) Retrieval quality levers (what actually moves the needle)
+
+Chunking: semantic (per symbol) beats naive fixed sizes for code.
+
+Hybrid search: vector + BM25 improves recall for rare tokens (API names).
+
+Reranking: cross-encoder reranker markedly improves precision@k.
+
+Metadata filters: restrict by repo, language, path for cleaner context.
+
+Deduplication: remove near-duplicate chunks before prompting.
+
+9) Evaluation & grounding checks
+
+Offline eval
+
+Create a small Q&A set from your repos (10–50 questions).
+
+Metrics: Recall@k (did we fetch a gold chunk), nDCG@k, Answer faithfulness (manual), Citations coverage.
+
+Online eval
+
+Thumbs up/down with free-text feedback.
+
+Log retrieved chunks + final answer for later review (redaction if needed).
+
+10) Observability & ops
+
+Tracing: one trace per query (ingest → retrieve → rerank → generate).
+
+Structured logs: latency by stage, token usage, cost per query.
+
+Indexes dashboard: doc counts, last ingested commit, top repos by size.
+
+Alerts: failed ingests, vector store errors, elevated latency.
+
+11) Security & privacy
+
+Secrets in .env (OpenAI key, GitHub token).
+
+GitHub scopes: minimum required; rotate tokens.
+
+CORS locked to your frontend domain.
+
+Rate limiting on /query.
+
+PII: not expected, but avoid logging raw question/context if sensitive.
+
+12) Scaling & cost control
+
+Caching:
+
+Embed once, reuse.
+
+Cache final answers for identical queries + filters.
+
+Smarter context: keep N small (6–10 chunks) with strong reranking.
+
+Model choices: smaller LLM for draft + bigger LLM for tough cases (router).
+
+Sharding: split indexes per repo or language if very large.
+
+13) Data freshness (keeping up with new commits)
+
+On a schedule or webhook, detect changed commits.
+
+Pull only changed files; recompute chunks/embeddings for those; upsert.
+
+Keep commit_sha in metadata so answers can reference the exact revision.
+
+14) Optional enhancements
+
+Symbol-level linking: answers link to function/class definitions.
+
+Read-the-Docs ingestion if repos have hosted docs.
+
+Tests-aware search: surface tests/examples first.
+
+Conversation memory: carry repo filters and prior context across turns.
+
+Multi-tenant: namespace the vector index per user/team.
+
+15) Definition of Done (practical checklist)
+
+Ingests selected repos; index persisted; /ingest idempotent.
+
+/query returns grounded answers with at least one citation most of the time.
+
+Frontend shows answer + sources; supports streaming.
+
+Logs + basic metrics; env-based config; Docker runs end-to-end locally.
+
+README explains setup, env vars, and common issues.
